@@ -1,6 +1,10 @@
 # ⚔️ LLM Arena · 模型竞技场
 
-一个本地运行的 Web 应用：**输入一个问题，并发发送给多个大模型，并排对比回答，给它们打分，生成排行榜**。用于直观对比不同 LLM 的实际表现，也是「AI 应用开发能力 + 模型选型理解」的求职作品集项目。
+[![CI](https://github.com/Liooo0/llm-arena/actions/workflows/ci.yml/badge.svg)](https://github.com/Liooo0/llm-arena/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
+
+一个本地运行的 Web 应用：**输入一个问题，并发发送给多个大模型，并排对比回答，给它们打分，生成排行榜**。用于直观对比不同 LLM 的实际表现，也是「AI 应用开发能力 + 模型选型理解」的实战作品集项目。
 
 > **一句话介绍**：本地并排评测多 LLM 的对战平台（FastAPI + SQLite + 零构建前端）；已评测 **63 题、181 条模型回答**，产出 **1 份正式选型报告**（`reports/benchmark-2026-08.md`）与 2 份夜间对战报告（08-04 / 08-10，共 130 次真实模型调用）。
 
@@ -34,12 +38,13 @@
 
 | 功能 | 说明 |
 | --- | --- |
-| ⚔️ 对比评测 | 输入问题 → 多选模型（默认全选 5 个）→ 选择分类 → **并发**调用所有选中模型 |
-| 🃏 结果卡片 | 每个模型一张卡：Markdown 渲染回答、耗时、token 数；单模型失败不影响其他，卡片显示错误原因 |
+| ⚔️ 对比评测 | 输入问题 → 多选模型（默认全选）→ 选择分类 → **并发流式**调用所有选中模型 |
+| 🃏 结果卡片 | 每个模型一张卡：Markdown 渲染回答、耗时、**首字延迟(TTFT)、生成速度(TPS)、成本**；单模型失败不影响其他，卡片显示错误原因 |
 | 👁 双盲对决 | 结果默认**匿名**（模型 A/B/C + 卡片乱序）消除品牌偏见；选定两张卡片判定胜负，可随时"揭晓"模型名 |
 | 🏆 Elo 排行榜 | pairwise 对决驱动 **Elo 评分**（K=32），与平均分互补：评分衡量绝对质量，Elo 衡量相对强弱 |
 | ⭐ 打分 | 每个回答可点 1–5 星，可反复修改，实时入库 |
-| 🗂 历史记录 | 所有评测可回看：问题、各模型回答、打分详情 |
+| 🤖 LLM Judge | 对战完成后后台自动审判：裁判模型（自动避开被评模型）从准确性/完整性/结构/可用性四维度打 1–5 分 + 一句话理由，与人工评分互补；也可 `POST /api/judge` 手动重判 |
+| 🗂 历史记录 | 所有评测可回看：问题、各模型回答、打分详情、Judge 结果 |
 | 💚 健康检查 | 页面展示每个模型 API 当前是否可用（加载时自动 ping，点击可刷新） |
 
 ---
@@ -100,6 +105,8 @@ ratings  (id, answer_id→answers UNIQUE, score 1-5,
 | --- | --- | --- |
 | POST | `/api/battle` | `{question, category, models[]}` → 并发调用 → `question_id + answers[]` |
 | POST | `/api/rate` | `{answer_id, score}` → 写入/覆盖评分 |
+| POST | `/api/duel` | `{winner_answer_id, loser_answer_id, outcome}` → 记录对决并更新 Elo |
+| POST | `/api/judge` | `{question_id}` → 触发该场评测的 LLM Judge（后台异步） |
 | GET | `/api/leaderboard?category=` | 排行数据（平均分倒序） |
 | GET | `/api/history` | 评测历史列表 |
 | GET | `/api/history/{id}` | 单次评测详情 |
@@ -111,21 +118,24 @@ ratings  (id, answer_id→answers UNIQUE, score 1-5,
 ### 1. 环境准备
 
 ```bash
-cd ~/projects/llm-arena
+git clone https://github.com/Liooo0/llm-arena.git
+cd llm-arena
 python3 -m venv venv && source venv/bin/activate
 pip install -r requirements.txt
 ```
 
 ### 2. 配置 API Key（安全红线）
 
-Key 只从环境变量 `LLM_ARENA_API_KEY` 读取，**绝不写入代码/README/git**。
+Key 只从环境变量读取（见 `.env.example`），**绝不写入代码 / README / git**。
 
 ```bash
-# 从本机密钥文件导出（示例路径，可按实际情况替换）
-export LLM_ARENA_API_KEY=$(grep -o 'OPENCODE_GO_API_KEY=.*' ~/.hermes/.env | cut -d= -f2)
+cp .env.example .env
+export LLM_ARENA_API_KEY="your-api-key"
+# 如需使用国内直连备选通道：
+# export ALI_API_KEY="your-dashscope-api-key"
 ```
 
-### 3. 配置代理（本机访问 opencode.ai 需走 ClashX）
+### 3. 配置代理（可选）
 
 ```bash
 export HTTPS_PROXY=http://127.0.0.1:7890 HTTP_PROXY=http://127.0.0.1:7890
@@ -158,14 +168,18 @@ bash scripts/acceptance_test.sh   # 需先完成步骤 2、3
 | 角色 | 模型 id | 名称 | 特点 |
 | --- | --- | --- | --- |
 | 🏭 **生产默认** | `deepseek-v4-flash` | DeepSeek V4 Flash | 快速、便宜、稳定，适合日常高并发生产场景 |
-| 🧠 **复杂推理** | `deepseek-v4-pro` | DeepSeek V4 Pro | 深度推理、代码分析强，适合复杂 Agent 任务 |
+| 🧠 **复杂推理** | `deepseek-v4-pro` | DeepSeek V4 Pro | 深度推理、代码分析强（推理模型，兼容 `reasoning_content` 输出） |
 | ⚖️ **对比基准** | `glm-5.2` | GLM 5.2 | 通用能力均衡（benchmark 参照系） |
 | ⚖️ **对比基准** | `kimi-k3` | Kimi K3 | 长文本、中文友好（该模型仅接受 `temperature=1`） |
 | ⚖️ **对比基准** | `qwen3.7-max` | Qwen 3.7 Max | 千问旗舰，综合最强（benchmark 参照系） |
-| 🚀 **国内直连** | `deepseek-v4-flash-0731` | DeepSeek V4 Flash · 直连 | 阿里云 token-plan 通道，代理挂了也能用 |
+| 🚀 **国内直连** | `deepseek-v4-flash-0731` | DeepSeek V4 Flash · 直连 | 阿里云 token-plan 通道，`trust_env=False` 强制直连 |
 | 🚀 **国内直连** | `qwen3.8-max-preview` | Qwen 3.8 Max · 直连 | 阿里云直连通道备选 |
 
 > 技术细节：不同模型对采样参数要求不同（例如 kimi-k3 拒绝非 1 的 temperature），故温度在模型配置中按需设置，`llm_client.py` 据此构造请求。
+
+> 通道说明：前 5 个走 opencode 海外通道（需 `LLM_ARENA_API_KEY` + 代理）；后 2 个走阿里云国内直连（需 `ALI_API_KEY`，`trust_env=False` 强制直连）。
+
+> 成本说明：卡面/排行榜的成本是**按 `llm_client.py` 里 `MODEL_PRICES` 单价估算**（占位价，仅供模型间相对比较），不保证与供应商实际计费一致。
 
 ## 界面截图
 
